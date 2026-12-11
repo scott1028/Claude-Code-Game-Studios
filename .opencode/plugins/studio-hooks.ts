@@ -9,7 +9,7 @@
 //   PostToolUse Write|Edit -> validate-assets, validate-skill-change (advisory)
 //   SessionStart           -> session-start, detect-gaps, log-instructions (first prompt per session; logged only — no injection channel exists at session start)
 //   PreCompact             -> pre-compact + session-start(source=compact), pushed into the compaction's system context so the checkpoint survives
-//   Stop                   -> session-stop (async, on idle; no idle event observed in v2.5.0 — see compat doc)
+//   Stop                   -> session-stop (async, on idle; the idle event exists in the v2.5.0 schema but its runtime firing has not been observed — see compat doc)
 //   SubagentStart          -> log-agent (on subagent tool call)
 //   SubagentStop           -> log-agent-stop + validate-agent-artifact on the child session's execution.succeeded/failed event — V2 subagents run in the background, so execute.after fires at spawn while the child is still running and can never see its output
 //   Notification           -> notify (fire-and-forget on permission evaluate)
@@ -27,7 +27,7 @@
 
 import { Plugin } from "@opencode/plugin"
 import { spawn, spawnSync } from "node:child_process"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -219,6 +219,22 @@ export default Plugin.define({
   id: "studio-hooks",
   async setup(ctx) {
     const root = (ctx.location as any)?.project?.canonical ?? ctx.location.directory
+    // Startup sweep for transcript dirs leaked by crashed runs; only >24 h
+    // old, so a hook still reading a fresh one can never race with this.
+    try {
+      const cutoff = Date.now() - 86_400_000
+      for (const d of readdirSync(tmpdir())) {
+        if (!d.startsWith("studio-hooks-")) continue
+        const full = join(tmpdir(), d)
+        try {
+          if (statSync(full).mtimeMs < cutoff) rmSync(full, { recursive: true, force: true })
+        } catch {
+          /* best effort */
+        }
+      }
+    } catch {
+      /* tmpdir unreadable; nothing to clean */
+    }
     const startedSessions = new Set<string>()
     // Eviction policy for the call/child maps below (m-E): entries are dropped
     // after STALE_MS or when the map passes MAX_TRACKED (oldest first), so a
@@ -403,13 +419,15 @@ export default Plugin.define({
 
     // Notification equivalent: fire-and-forget, off the critical path.
     // permission.evaluate can fire several times per prompt; one notify.sh
-    // per window is enough (throttle keeps a chatty evaluate loop from
-    // spawning a shell storm).
-    let lastNotifyAt = 0
+    // per session per window is enough (throttle keyed by session so a busy
+    // session cannot mute notifications for the others).
+    const lastNotifyAt = new Map<string, number>()
     await ctx.permission.hook("evaluate", (event: any) => {
+      const key = String(event.sessionID ?? "global")
       const now = Date.now()
-      if (now - lastNotifyAt < 2_000) return
-      lastNotifyAt = now
+      if (now - (lastNotifyAt.get(key) ?? 0) < 2_000) return
+      lastNotifyAt.set(key, now)
+      for (const [k, t] of lastNotifyAt) if (now - t >= 2_000) lastNotifyAt.delete(k)
       runHookAsync(root, "notify.sh", {
         hook_event_name: "Notification",
         notification_type: "permission_prompt",
@@ -476,6 +494,16 @@ export default Plugin.define({
           // `properties` left sessionID undefined on every event, so no child
           // ever matched and SubagentStop silently never fired.
           const p: any = (ev as any).data ?? (ev as any).properties ?? {}
+          // Renew tracked children on any of their events (N16): a child
+          // still emitting events is working, not leaked — pure time-based
+          // eviction would drop it mid-run and its terminal event would then
+          // be ignored. Tradeoff: the MAX_TRACKED cap can still evict the
+          // oldest children under extreme (>500) concurrent spawns; STALE_MS
+          // only applies to children that went completely silent.
+          if (runningChildren.size && p.sessionID) {
+            const tracked = runningChildren.get(p.sessionID)
+            if (tracked) tracked.ts = Date.now()
+          }
           const type = String(ev.type)
           // Terminal events only. The vocabulary also carries
           // session.execution.started / .interrupted; treating `started` as a

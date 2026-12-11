@@ -100,6 +100,9 @@ for f in "$SRC"/*.md; do
     [ -n "$maxturns" ] && echo "steps: $maxturns"
     if [ -n "$allowed" ]; then
       # Allowlist -> deny-all base + per-action allow (last match wins).
+      case "$allowed" in
+        \[*\]) echo "gen-opencode-agents: $name: bracketed tools list not parsed per entry; entries are treated as unmapped" >&2 ;;
+      esac
       allowed_actions=" "
       printf '%s\n' "$allowed" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | while read -r tool; do
         [ -n "$tool" ] || continue
@@ -129,13 +132,12 @@ for f in "$SRC"/*.md; do
       fi
     fi
     if [ -n "$disallowed" ]; then
-      # Emit the key here too when no earlier block did (no tools:, or every
-      # tool unmapped): bare list items with no `permissions:` key above are
-      # malformed YAML.
-      if [ "$perms_emitted" = 0 ]; then
-        echo "permissions:"
-        perms_emitted=1
-      fi
+      case "$disallowed" in
+        \[*\]) echo "gen-opencode-agents: $name: bracketed disallowedTools list not parsed per entry; entries are treated as unmapped" >&2 ;;
+      esac
+      # Buffer the deny lines first: when every entry is unmapped there is
+      # nothing to list, and a `permissions:` key with no items under it is a
+      # dangling key (parses as YAML null), not an empty rule set.
       printf '%s\n' "$disallowed" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | while read -r tool; do
         [ -n "$tool" ] || continue
         action="$(map_tool "$tool")"
@@ -144,7 +146,15 @@ for f in "$SRC"/*.md; do
           continue
         fi
         echo "  - { action: $action, resource: \"*\", effect: deny }"
-      done
+      done > "$out.denies"
+      if [ -s "$out.denies" ]; then
+        if [ "$perms_emitted" = 0 ]; then
+          echo "permissions:"
+          perms_emitted=1
+        fi
+        cat "$out.denies"
+      fi
+      rm -f "$out.denies"
     fi
     echo "---"
     echo ""

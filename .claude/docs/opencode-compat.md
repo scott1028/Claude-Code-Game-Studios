@@ -92,10 +92,11 @@ event model cannot mirror it exactly. What differs, honestly:
   fields live under `event.data` in v2.5.0; proof:
   `production/qa/evidence/e3-subagentstop-hook-fired-2026-12-11.txt`).
 - **Stop is idle-based and currently inert.** `session-stop.sh` fires on a
-  session `idle` event; no idle event exists in the observed v2.5.0 vocabulary
-  (full event dump during subagent + compaction runs), so it does not fire
-  today. The wiring stays for when such an event lands; child-session events
-  are excluded from it regardless.
+  session `idle` event; the idle event exists in the v2.5.0 schema but its
+  runtime firing has not been observed (full event dump during subagent +
+  compaction runs showed no idle among the emitted types), so it does not
+  fire today. The wiring stays for when it lands; child-session events are
+  excluded from it regardless.
 - **Hooks behave the same otherwise.** The write/read/commit/push validators run
   through `.opencode/plugins/studio-hooks.ts`; a blocked action surfaces as a
   tool error carrying the hook's reason.
