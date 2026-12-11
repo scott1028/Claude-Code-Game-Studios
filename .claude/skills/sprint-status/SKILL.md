@@ -3,11 +3,11 @@ name: sprint-status
 description: "Fast, concise sprint snapshot — burndown and emerging risks for situational awareness. 'How is the sprint going?'"
 argument-hint: "[sprint-number or blank for current]"
 user-invocable: true
-allowed-tools: Read, Glob, Grep, Bash(bash "*/.claude/skills/sprint-status/../../hooks/yaml-helper.sh" resolve_config *), Bash(bash "*/.claude/skills/sprint-status/../../scripts/story-status.sh"), Bash(bash .claude/scripts/story-status.sh*)
+allowed-tools: Read, Glob, Grep, Bash(bash ".claude/hooks/yaml-helper.sh" resolve_config *), Bash(bash ".claude/scripts/story-status.sh"), Bash(bash .claude/scripts/story-status.sh*)
 model: haiku
 ---
 
-!`bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" resolve_config --keys story_granularity,workflow`
+!`bash ".claude/hooks/yaml-helper.sh" resolve_config --keys story_granularity,workflow`
 
 
 
@@ -46,7 +46,7 @@ at `balanced` (`rigor: standard`), **AC-sized** at `fine`.
        or `Not Started` story — in build order), then `BLOCKED`, `OTHER`,
        `NO_STATUS` and the `COMPLETE` count:
 
-!`bash "${CLAUDE_SKILL_DIR}/../../scripts/story-status.sh"`
+!`bash ".claude/scripts/story-status.sh"`
 
     2. Print, in under 15 lines: `Build order: [N] of [M] stories complete`
        from the `COMPLETE` line (count only `Complete` and `Done` stories —

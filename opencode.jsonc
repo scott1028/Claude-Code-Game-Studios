@@ -1,0 +1,45 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // OpenCode adapter for this repo. `.claude/` stays the source of truth for
+  // skills, agents, hooks and docs; this file only wires the OpenCode side.
+  // Skills load automatically from .claude/skills (compatibility source).
+
+  "instructions": [
+    // Tool-name / behavior mapping for OpenCode harnesses.
+    ".claude/docs/opencode-compat.md",
+    // The three files CLAUDE.md pulls in with @import, which OpenCode does not resolve.
+    ".claude/docs/directory-structure.md",
+    ".claude/docs/coordination-rules.md",
+    ".claude/docs/coding-standards.md"
+  ],
+
+  "permissions": [
+    // Studio helper scripts and hooks are pre-approved (mirrors the allow list
+    // in .claude/settings.json).
+    { "action": "shell", "resource": "bash .claude/scripts/*", "effect": "allow" },
+    { "action": "shell", "resource": "bash .claude/hooks/*", "effect": "allow" },
+
+    // Destructive commands (representative subset of the .claude/settings.json
+    // deny list; PowerShell variants omitted — Linux/macOS hosts only).
+    { "action": "shell", "resource": "rm -rf *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -fr *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -r -f *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -Rf *", "effect": "deny" },
+    { "action": "shell", "resource": "rm --recursive --force*", "effect": "deny" },
+    { "action": "shell", "resource": "git push --force*", "effect": "deny" },
+    { "action": "shell", "resource": "git push -f *", "effect": "deny" },
+    { "action": "shell", "resource": "git push *--force*", "effect": "deny" },
+    { "action": "shell", "resource": "git push * +*", "effect": "deny" },
+    { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
+    { "action": "shell", "resource": "git clean* -f*", "effect": "deny" },
+    { "action": "shell", "resource": "git clean* --force*", "effect": "deny" },
+    { "action": "shell", "resource": "sudo *", "effect": "deny" },
+    { "action": "shell", "resource": "chmod 777*", "effect": "deny" },
+
+    // Secrets and binary engine assets (mirrors Read/Edit denies).
+    { "action": "read", "resource": "**/.env*", "effect": "deny" },
+    { "action": "edit", "resource": "**/.env*", "effect": "deny" },
+    { "action": "edit", "resource": "**/*.uasset", "effect": "deny" },
+    { "action": "edit", "resource": "**/*.umap", "effect": "deny" }
+  ]
+}
