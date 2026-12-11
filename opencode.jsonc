@@ -14,32 +14,56 @@
   ],
 
   "permissions": [
+    // SECURITY POSTURE — read this before trusting the deny list below.
+    // Rules are ordered wildcards over the action's resource; for shell the
+    // pattern matches anywhere inside the full command string (verified: a
+    // chained or quoted `rm -rf …` still hits `rm -rf *`, and even a command
+    // merely mentioning one is blocked). Last match wins, and anything no rule
+    // matches is ALLOWED (fail-open). This list is a representative subset of
+    // the .claude/settings.json deny list for Linux/macOS hosts — PowerShell
+    // variants are NOT covered; an unlisted variant runs. The full-list
+    // enforcement lives in Claude Code; here the hook layer
+    // (.opencode/plugins/studio-hooks.ts) carries the blocking checks
+    // (validate-commit, validate-push).
+    //
     // Studio helper scripts and hooks are pre-approved (mirrors the allow list
     // in .claude/settings.json).
     { "action": "shell", "resource": "bash .claude/scripts/*", "effect": "allow" },
     { "action": "shell", "resource": "bash .claude/hooks/*", "effect": "allow" },
 
-    // Destructive commands (representative subset of the .claude/settings.json
-    // deny list; PowerShell variants omitted — Linux/macOS hosts only).
+    // Destructive commands (representative subset; see the posture note above).
     { "action": "shell", "resource": "rm -rf *", "effect": "deny" },
     { "action": "shell", "resource": "rm -fr *", "effect": "deny" },
     { "action": "shell", "resource": "rm -r -f *", "effect": "deny" },
     { "action": "shell", "resource": "rm -Rf *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -fR *", "effect": "deny" },
     { "action": "shell", "resource": "rm --recursive --force*", "effect": "deny" },
+    { "action": "shell", "resource": "rm --force --recursive*", "effect": "deny" },
     { "action": "shell", "resource": "git push --force*", "effect": "deny" },
     { "action": "shell", "resource": "git push -f *", "effect": "deny" },
     { "action": "shell", "resource": "git push *--force*", "effect": "deny" },
     { "action": "shell", "resource": "git push * +*", "effect": "deny" },
+    { "action": "shell", "resource": "git *push* +*", "effect": "deny" },
     { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
+    { "action": "shell", "resource": "git *reset *--hard*", "effect": "deny" },
     { "action": "shell", "resource": "git clean* -f*", "effect": "deny" },
     { "action": "shell", "resource": "git clean* --force*", "effect": "deny" },
+    { "action": "shell", "resource": "git *clean* -f*", "effect": "deny" },
+    { "action": "shell", "resource": "git *clean* --force*", "effect": "deny" },
     { "action": "shell", "resource": "sudo *", "effect": "deny" },
     { "action": "shell", "resource": "chmod 777*", "effect": "deny" },
 
-    // Secrets and binary engine assets (mirrors Read/Edit denies).
+    // Secrets and binary engine assets (mirrors Read/Edit denies). The `**/`
+    // form only matches nested paths — a whole-value wildcard needs at least
+    // one directory segment — so the root-level spelling is denied separately;
+    // without it, `.env` at the repo root would silently slip through.
+    { "action": "read", "resource": ".env*", "effect": "deny" },
     { "action": "read", "resource": "**/.env*", "effect": "deny" },
+    { "action": "edit", "resource": ".env*", "effect": "deny" },
     { "action": "edit", "resource": "**/.env*", "effect": "deny" },
+    { "action": "edit", "resource": "*.uasset", "effect": "deny" },
     { "action": "edit", "resource": "**/*.uasset", "effect": "deny" },
+    { "action": "edit", "resource": "*.umap", "effect": "deny" },
     { "action": "edit", "resource": "**/*.umap", "effect": "deny" }
   ]
 }

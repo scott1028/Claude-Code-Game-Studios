@@ -7,7 +7,7 @@ How a skill learns its effective settings. **One command, no prose chain.**
 A skill that needs config puts this near the top of its **body** (not frontmatter):
 
 ````markdown
-!`bash ".claude/hooks/yaml-helper.sh" resolve_config --keys a,b`
+!`bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" resolve_config --keys a,b`
 ````
 
 **and** pre-approves exactly that command in its own frontmatter, with its own

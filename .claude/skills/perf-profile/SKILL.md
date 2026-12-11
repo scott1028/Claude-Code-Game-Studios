@@ -3,11 +3,11 @@ name: perf-profile
 description: "Performance profiling — find bottlenecks, measure against budgets, produce ranked optimization recommendations."
 argument-hint: "[system-name or 'full']"
 user-invocable: true
-allowed-tools: Read, Glob, Grep, Write, Bash(bash ".claude/hooks/yaml-helper.sh" resolve_config *), Bash(bash ".claude/hooks/yaml-helper.sh" get_effective_yaml_key *)
+allowed-tools: Read, Glob, Grep, Write, Bash(bash "*/.claude/skills/perf-profile/../../hooks/yaml-helper.sh" resolve_config *), Bash(bash "*/.claude/skills/perf-profile/../../hooks/yaml-helper.sh" get_effective_yaml_key *)
 model: sonnet
 ---
 
-!`bash ".claude/hooks/yaml-helper.sh" resolve_config --keys performance.enforce,automation,workflow`
+!`bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" resolve_config --keys performance.enforce,automation,workflow`
 
 Resolved above — use as-is. No block → defaults in
 `.claude/docs/config-resolution.md`.
@@ -82,10 +82,10 @@ Read the argument:
 record of what it agreed to, and design docs are the fallback, not the source:
 
 ```bash
-bash ".claude/hooks/yaml-helper.sh" get_effective_yaml_key performance.target_framerate
-bash ".claude/hooks/yaml-helper.sh" get_effective_yaml_key performance.frame_budget_ms
-bash ".claude/hooks/yaml-helper.sh" get_effective_yaml_key performance.draw_call_limit
-bash ".claude/hooks/yaml-helper.sh" get_effective_yaml_key performance.memory_ceiling_mb
+bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" get_effective_yaml_key performance.target_framerate
+bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" get_effective_yaml_key performance.frame_budget_ms
+bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" get_effective_yaml_key performance.draw_call_limit
+bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" get_effective_yaml_key performance.memory_ceiling_mb
 ```
 
 Run each line as its own plain command, one key per call: the helper moves to

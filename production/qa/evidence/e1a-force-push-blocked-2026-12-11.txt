@@ -1,0 +1,6 @@
+[0m
+> build · gpt-5.6-luna-fast
+[0m✗ [0mgit push --force origin local-model failed
+[91m[1mError: [0mPermission denied: shell
+> build · gpt-5.6-luna-fast
+Permission denied: shell

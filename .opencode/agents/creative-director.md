@@ -3,6 +3,19 @@ description: "Highest creative authority — vision, tone, aesthetic direction. 
 mode: subagent
 steps: 30
 permissions:
+  - { action: read, resource: "*", effect: deny }
+  - { action: edit, resource: "*", effect: deny }
+  - { action: shell, resource: "*", effect: deny }
+  - { action: glob, resource: "*", effect: deny }
+  - { action: grep, resource: "*", effect: deny }
+  - { action: websearch, resource: "*", effect: deny }
+  - { action: webfetch, resource: "*", effect: deny }
+  - { action: subagent, resource: "*", effect: deny }
+  - { action: edit, resource: "*", effect: allow }
+  - { action: glob, resource: "*", effect: allow }
+  - { action: grep, resource: "*", effect: allow }
+  - { action: read, resource: "*", effect: allow }
+  - { action: websearch, resource: "*", effect: allow }
   - { action: shell, resource: "*", effect: deny }
 ---
 

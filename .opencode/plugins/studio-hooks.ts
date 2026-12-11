@@ -5,16 +5,24 @@
 //   PreToolUse Bash        -> validate-commit, validate-push
 //   PreToolUse Write|Edit  -> validate-registry, validate-write
 //   PreToolUse Read        -> validate-read
-//   PostToolUse Write|Edit -> validate-assets, validate-skill-change
-//   SessionStart           -> session-start, detect-gaps, log-instructions (first prompt per session)
-//   PreCompact             -> pre-compact
+//   PostToolUse Write|Edit -> validate-assets, validate-skill-change (advisory)
+//   SessionStart           -> session-start, detect-gaps, log-instructions (first prompt per session; logged only — no injection channel exists at session start)
+//   PreCompact             -> pre-compact + session-start(source=compact), pushed into the compaction's system context so the checkpoint survives
 //   Stop                   -> session-stop (async, on idle)
-//   SubagentStart/Stop     -> log-agent / log-agent-stop + validate-agent-artifact
+//   SubagentStart          -> log-agent (on subagent tool call)
+//   SubagentStop           -> log-agent-stop + validate-agent-artifact on the child session's execution.succeeded/failed event — V2 subagents run in the background, so execute.after fires at spawn while the child is still running and can never see its output
 //   Notification           -> notify (fire-and-forget on permission evaluate)
 //
-// Blocking: a hook exiting 2 (or answering permissionDecision=deny) throws from
-// execute.before, so the model sees the hook's reason as the tool error. Any
-// other hook failure is logged and never blocks — hooks must not break sessions.
+// Blocking: a hook exiting 2 (or answering permissionDecision=deny) throws a
+// HookBlockError from execute.before, so the model sees the hook's reason as
+// the tool error. Only HookBlockError propagates; any other failure is logged
+// and never blocks (fail-open contract). PostToolUse and SubagentStop cannot
+// block on OpenCode — a deny there is logged as a warning instead.
+//
+// Advisory channel: a hook's systemMessage / additionalContext has no OpenCode
+// event of its own, so it is appended to the tool result content the model
+// reads — directly for PostToolUse hooks, stashed by call id from PreToolUse
+// ones and drained when the same call completes.
 
 import { Plugin } from "@opencode/plugin"
 import { spawn, spawnSync } from "node:child_process"
@@ -44,6 +52,16 @@ const TIMEOUTS: Record<string, number> = {
 const WRITE_TOOLS = new Set(["write", "edit", "patch", "multiedit"])
 const BASH_TOOLS = new Set(["bash", "shell"])
 const SUBAGENT_TOOLS = new Set(["subagent", "task"])
+
+// A hook decision that must block (exit 2 / permissionDecision=deny). Callers
+// discriminate with `instanceof HookBlockError` — never by message wording,
+// which hooks are free to rephrase.
+class HookBlockError extends Error {
+  constructor(readonly script: string, reason: string) {
+    super(reason)
+    this.name = "HookBlockError"
+  }
+}
 
 // Claude tool_name per opencode tool id; unmapped tools get no hooks.
 function claudeToolName(tool: string): string | undefined {
@@ -104,34 +122,59 @@ function runHookAsync(root: string, script: string, payload: any): void {
   }
 }
 
-// Claude's exit-code-2 / permissionDecision contract -> throw to block.
-function interpret(script: string, res: { code: number | null; out: string; err: string }): void {
-  if (res.code === 2) throw new Error(res.err.trim() || `${script}: blocked by studio hook`)
+// Claude's exit-code-2 / permissionDecision contract -> HookBlockError.
+// Returns advisory lines (systemMessage / additionalContext) for the caller
+// to surface; other non-zero exits are logged, not surfaced.
+function interpret(
+  script: string,
+  res: { code: number | null; out: string; err: string },
+): string[] {
+  if (res.code === 2) throw new HookBlockError(script, res.err.trim() || `${script}: blocked by studio hook`)
   if (res.code !== 0 && res.code !== null) {
     console.error(`studio-hooks: ${script} exited ${res.code}: ${res.err.slice(0, 400)}`)
-    return
+    return []
   }
   const line = res.out.trim()
-  if (!line.startsWith("{")) return
+  if (!line.startsWith("{")) return []
+  let j: any
   try {
-    const j = JSON.parse(line)
-    const hso = j?.hookSpecificOutput ?? {}
-    if (hso.permissionDecision === "deny")
-      throw new Error(hso.permissionDecisionReason || `${script}: denied`)
-    if (j.systemMessage) console.log(`studio-hooks: ${script}: ${String(j.systemMessage).slice(0, 400)}`)
+    j = JSON.parse(line)
+  } catch {
+    return [] // not hook JSON after all
+  }
+  const hso = j?.hookSpecificOutput ?? {}
+  if (hso.permissionDecision === "deny")
+    throw new HookBlockError(script, hso.permissionDecisionReason || `${script}: denied`)
+  const advisories: string[] = []
+  if (j.systemMessage) advisories.push(String(j.systemMessage))
+  if (hso.additionalContext) advisories.push(String(hso.additionalContext))
+  return advisories
+}
+
+// Append advisory text to a tool result so the model sees it. Result shape
+// varies by tool; mutate whichever content channel exists.
+function injectAdvisory(event: any, lines: string[]): void {
+  if (!lines.length) return
+  const text = lines.map((l) => `[studio-hooks] ${l}`).join("\n")
+  try {
+    const result = event?.result
+    if (Array.isArray(result?.content)) result.content.push({ type: "text", text })
+    else if (typeof result?.output === "string") result.output += `\n${text}`
+    else console.log(`studio-hooks: advisory (no result channel): ${text.slice(0, 400)}`)
   } catch (e) {
-    if (e instanceof Error && e.message !== line && !String((e as any)?.message).startsWith("Unexpected")) throw e
+    console.error(`studio-hooks: advisory injection failed: ${e}`)
   }
 }
 
-// Best-effort Claude-format transcript JSONL for scripts that read transcript_path.
+// Best-effort Claude-format transcript JSONL for scripts that read a
+// transcript path (validate-agent-artifact.sh reads agent_transcript_path).
 function writeTranscript(messages: readonly any[]): string | undefined {
   try {
     const dir = mkdtempSync(join(tmpdir(), "studio-hooks-"))
     const file = join(dir, "transcript.jsonl")
     const lines = messages.map((m) => {
       const role = m?.role ?? m?.info?.role ?? "user"
-      const parts = Array.isArray(m?.content) ? m.content : []
+      const parts = Array.isArray(m?.content) ? m.content : Array.isArray(m?.parts) ? m.parts : []
       const text = parts
         .map((p: any) => (typeof p === "string" ? p : p?.text ?? ""))
         .join("")
@@ -144,15 +187,23 @@ function writeTranscript(messages: readonly any[]): string | undefined {
   }
 }
 
-function extractText(result: any): string {
+// Last assistant text from a ctx.session.context() message list; the element
+// shape varies by version, so walk it defensively and fall back to "".
+function lastAssistantText(context: any): string {
   try {
-    if (typeof result === "string") return result
-    const c = result?.content
-    if (Array.isArray(c)) return c.map((p: any) => (typeof p === "string" ? p : p?.text ?? "")).join("")
-    return String(result?.output ?? result?.text ?? "")
+    const messages: any[] = Array.isArray(context) ? context : (context?.messages ?? [])
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      const role = m?.role ?? m?.info?.role
+      if (role !== "assistant") continue
+      const parts = Array.isArray(m?.content) ? m.content : Array.isArray(m?.parts) ? m.parts : []
+      const text = parts.map((p: any) => (typeof p === "string" ? p : p?.text ?? "")).join("")
+      if (text) return text
+    }
   } catch {
-    return ""
+    /* advisory only */
   }
+  return ""
 }
 
 export default Plugin.define({
@@ -160,8 +211,15 @@ export default Plugin.define({
   async setup(ctx) {
     const root = (ctx.location as any)?.project?.canonical ?? ctx.location.directory
     const startedSessions = new Set<string>()
+    // PreToolUse advisories keyed by tool call id, drained by execute.after.
+    const pendingAdvisories = new Map<string, string[]>()
+    // Background child sessions spawned through the subagent tool, awaiting
+    // their execution.succeeded/failed event (SubagentStop equivalent).
+    const runningChildren = new Map<string, { agent?: string; callId: string }>()
 
-    // SessionStart equivalent: once per session, on its first prompt.
+    // SessionStart equivalent: once per session, on its first prompt. Output
+    // has no injection channel before the model's first turn; it is logged
+    // only (see opencode-compat.md "Hook parity limits").
     await ctx.session.hook("prompt", (event) => {
       const sid = event.sessionID
       if (!sid || startedSessions.has(sid)) return
@@ -182,8 +240,10 @@ export default Plugin.define({
       }
     })
 
-    // PreToolUse equivalents.
+    // PreToolUse equivalents. Only a HookBlockError may propagate; any other
+    // failure logs and lets the tool run (fail-open contract).
     await ctx.tool.hook("execute.before", (event: any) => {
+      const advisories: string[] = []
       try {
         const sid = event.sessionID ?? "opencode"
         const tool = String(event.tool ?? "")
@@ -195,76 +255,116 @@ export default Plugin.define({
           tool_input: claudeToolInput(tool, event.input),
         }
         if (BASH_TOOLS.has(tool)) {
-          for (const s of ["validate-commit.sh", "validate-push.sh"]) interpret(s, runHook(root, s, base))
+          for (const s of ["validate-commit.sh", "validate-push.sh"]) advisories.push(...interpret(s, runHook(root, s, base)))
         } else if (WRITE_TOOLS.has(tool)) {
-          for (const s of ["validate-registry.sh", "validate-write.sh"]) interpret(s, runHook(root, s, base))
+          for (const s of ["validate-registry.sh", "validate-write.sh"]) advisories.push(...interpret(s, runHook(root, s, base)))
         } else if (tool === "read") {
-          interpret("validate-read.sh", runHook(root, "validate-read.sh", base))
+          advisories.push(...interpret("validate-read.sh", runHook(root, "validate-read.sh", base)))
         } else if (SUBAGENT_TOOLS.has(tool)) {
           const agent = event.input?.subagent_type ?? event.input?.agent ?? event.input?.name
           runHookAsync(root, "log-agent.sh", {
             hook_event_name: "SubagentStart",
             session_id: sid,
             agent_type: agent,
-            agent_id: String(event.callID ?? ""),
+            agent_id: String(event.id ?? ""),
             cwd: root,
           })
         }
       } catch (e) {
-        if (e instanceof Error && e.message.startsWith("studio-hooks")) throw e
-        throw e // blocking decisions from interpret() must propagate
+        if (e instanceof HookBlockError) throw e
+        console.error(`studio-hooks: execute.before failed (running tool anyway): ${e}`)
       }
+      if (advisories.length && event.id) pendingAdvisories.set(String(event.id), advisories)
     })
 
-    // PostToolUse equivalents.
+    // PostToolUse equivalents. OpenCode fires this after the call settled; it
+    // cannot block, so a hook denial here is logged as a warning. Runs only on
+    // completed calls; stashed PreToolUse advisories are injected either way.
     await ctx.tool.hook("execute.after", async (event: any) => {
-      try {
-        const tool = String(event.tool ?? "")
-        if (!WRITE_TOOLS.has(tool) && !SUBAGENT_TOOLS.has(tool)) return
-        const sid = event.sessionID ?? "opencode"
-        if (WRITE_TOOLS.has(tool)) {
-          const payload = {
-            hook_event_name: "PostToolUse",
-            session_id: sid,
-            cwd: root,
-            tool_name: claudeToolName(tool) ?? tool,
-            tool_input: claudeToolInput(tool, event.input),
-          }
-          for (const s of ["validate-assets.sh", "validate-skill-change.sh"]) interpret(s, runHook(root, s, payload))
-        } else {
-          const agent = event.input?.subagent_type ?? event.input?.agent ?? event.input?.name
-          const last = extractText(event.result)
-          const payload = {
-            hook_event_name: "SubagentStop",
-            session_id: sid,
-            cwd: root,
-            agent_type: agent,
-            agent_id: String(event.callID ?? ""),
-            last_assistant_message: last.slice(0, 20_000),
-          }
-          runHookAsync(root, "log-agent-stop.sh", payload)
-          interpret("validate-agent-artifact.sh", runHook(root, "validate-agent-artifact.sh", payload))
+      const callId = String(event.id ?? "")
+      const stashed = pendingAdvisories.get(callId)
+      if (stashed) pendingAdvisories.delete(callId)
+
+      // SubagentStop anchor: the spawn returns while the child is still
+      // running; remember its session id and let the lifecycle event below
+      // fire when it actually finishes.
+      if (SUBAGENT_TOOLS.has(String(event.tool ?? ""))) {
+        const childSid = event.result?.metadata?.sessionID
+        if (typeof childSid === "string" && childSid) {
+          runningChildren.set(childSid, {
+            agent: event.input?.subagent_type ?? event.input?.agent ?? event.input?.name,
+            callId,
+          })
         }
+        injectAdvisory(event, stashed ?? [])
+        return
+      }
+
+      if (event.status !== "completed") {
+        injectAdvisory(event, stashed ?? [])
+        return
+      }
+      const tool = String(event.tool ?? "")
+      if (!WRITE_TOOLS.has(tool)) {
+        injectAdvisory(event, stashed ?? [])
+        return
+      }
+      try {
+        const payload = {
+          hook_event_name: "PostToolUse",
+          session_id: event.sessionID ?? "opencode",
+          cwd: root,
+          tool_name: claudeToolName(tool) ?? tool,
+          tool_input: claudeToolInput(tool, event.input),
+        }
+        const advisories = [...(stashed ?? [])]
+        for (const s of ["validate-assets.sh", "validate-skill-change.sh"]) {
+          try {
+            advisories.push(...interpret(s, runHook(root, s, payload)))
+          } catch (e) {
+            if (e instanceof HookBlockError) console.error(`studio-hooks: ${e.script} denied a completed write (PostToolUse cannot block): ${e.message}`)
+            else throw e
+          }
+        }
+        injectAdvisory(event, advisories)
       } catch (e) {
-        if (e instanceof Error && e.message.includes("blocked")) throw e
         console.error(`studio-hooks: execute.after failed: ${e}`)
+        injectAdvisory(event, stashed ?? [])
       }
     })
 
-    // PreCompact equivalent.
+    // PreCompact equivalent. pre-compact.sh logs the compaction; OpenCode
+    // never re-fires SessionStart(source=compact) the way Claude Code does, so
+    // the session checkpoint would reach no one after a compaction — push it
+    // into the compaction's system context instead (verified to survive into
+    // the post-compaction context).
     await ctx.session.hook("compaction", (event: any) => {
+      const sid = event.sessionID ?? "opencode"
       try {
         const payload = {
           hook_event_name: "PreCompact",
           trigger: "auto",
-          session_id: event.sessionID ?? "opencode",
+          session_id: sid,
           cwd: root,
           transcript_path: writeTranscript(event.messages ?? []),
         }
-        interpret("pre-compact.sh", runHook(root, "pre-compact.sh", payload))
+        for (const line of interpret("pre-compact.sh", runHook(root, "pre-compact.sh", payload))) {
+          pushSystemContext(event, line)
+        }
       } catch (e) {
-        if (e instanceof Error && e.message.includes("blocked")) throw e
-        console.error(`studio-hooks: pre-compact failed: ${e}`)
+        if (e instanceof HookBlockError) console.error(`studio-hooks: ${e.script} denied compaction (cannot block here): ${e.message}`)
+        else console.error(`studio-hooks: pre-compact failed: ${e}`)
+      }
+      try {
+        const r = runHook(root, "session-start.sh", {
+          hook_event_name: "SessionStart",
+          session_id: sid,
+          source: "compact",
+          cwd: root,
+        })
+        if (r.out.trim()) pushSystemContext(event, r.out.trim().slice(0, 8_000))
+      } catch (e) {
+        console.error(`studio-hooks: compact checkpoint injection failed: ${e}`)
       }
     })
 
@@ -278,19 +378,64 @@ export default Plugin.define({
       })
     })
 
-    // Stop equivalent: async checkpoint on idle.
+    // SubagentStop + Stop equivalents on session lifecycle events.
+    // TODO(studio-hooks parity): validate-agent-artifact cannot block a
+    // finished background subagent — OpenCode exposes no synchronous stop
+    // hook — so its reason is logged as a warning. See
+    // .claude/docs/opencode-compat.md "Hook parity limits".
+    const finishChild = async (childSid: string, run: { agent?: string; callId: string }) => {
+      try {
+        let context: any
+        try {
+          context = await (ctx.session as any).context?.(childSid)
+        } catch {
+          /* context() unavailable on this build; send what we have */
+        }
+        const messages: any[] = Array.isArray(context) ? context : (context?.messages ?? [])
+        const transcriptPath = writeTranscript(messages)
+        const payload: any = {
+          hook_event_name: "SubagentStop",
+          session_id: childSid,
+          cwd: root,
+          agent_type: run.agent,
+          agent_id: run.callId,
+          last_assistant_message: lastAssistantText(context).slice(0, 20_000),
+        }
+        // Only present when readable: the hook treats a named-but-empty path
+        // as a broken artifact contract and warns on it.
+        if (transcriptPath) payload.agent_transcript_path = transcriptPath
+        runHookAsync(root, "log-agent-stop.sh", payload)
+        try {
+          for (const line of interpret("validate-agent-artifact.sh", runHook(root, "validate-agent-artifact.sh", payload))) {
+            console.log(`studio-hooks: validate-agent-artifact: ${line.slice(0, 600)}`)
+          }
+        } catch (e) {
+          if (e instanceof HookBlockError) console.error(`studio-hooks: validate-agent-artifact flagged ${run.agent ?? "subagent"} (advisory only): ${e.message}`)
+          else throw e
+        }
+      } catch (e) {
+        console.error(`studio-hooks: subagent-stop failed: ${e}`)
+      }
+    }
+
     const controller = new AbortController()
     void (async () => {
       const seenIdle = new Set<string>()
       for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
         try {
+          const p: any = (ev as any).properties ?? {}
+          if (String(ev.type).startsWith("session.execution.") && runningChildren.has(p.sessionID)) {
+            finishChild(p.sessionID, runningChildren.get(p.sessionID)!)
+            runningChildren.delete(p.sessionID)
+            continue
+          }
           if (!String(ev.type).includes("idle")) continue
-          const sid = (ev as any).properties?.sessionID ?? (ev as any).sessionID
-          if (!sid) continue
+          const sid = p.sessionID ?? (ev as any).sessionID
+          if (!sid || seenIdle.has(sid)) continue
           seenIdle.add(sid)
           runHookAsync(root, "session-stop.sh", { session_id: sid, cwd: root })
         } catch (e) {
-          console.error(`studio-hooks: idle hook failed: ${e}`)
+          console.error(`studio-hooks: lifecycle hook failed: ${e}`)
         }
       }
     })()
@@ -298,3 +443,9 @@ export default Plugin.define({
     return () => controller.abort()
   },
 })
+
+function pushSystemContext(event: any, text: string): void {
+  if (!text) return
+  if (Array.isArray(event?.system)) event.system.push(text)
+  else console.log(`studio-hooks: compaction context (no system channel): ${text.slice(0, 300)}`)
+}

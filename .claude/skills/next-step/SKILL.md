@@ -3,7 +3,7 @@ name: next-step
 description: "Names the one next step: make a game, change it after play, grow it, or the next studio-mode step. Use when asked what to do next, or stuck."
 argument-hint: "[optional: what you just finished, e.g. 'finished design-review' or 'stuck on ADRs']"
 user-invocable: true
-allowed-tools: Read, Glob, Grep, Bash(bash ".claude/hooks/yaml-helper.sh" resolve_config *), Bash(bash ".claude/scripts/story-status.sh"), Bash(bash .claude/scripts/story-status.sh*), Bash(bash .claude/scripts/artifact-check.sh *), Bash(bash ".claude/scripts/artifact-check.sh" *), Bash(bash ./.claude/scripts/artifact-check.sh *), Bash(git log *)
+allowed-tools: Read, Glob, Grep, Bash(bash "*/.claude/skills/next-step/../../hooks/yaml-helper.sh" resolve_config *), Bash(bash "*/.claude/skills/next-step/../../scripts/story-status.sh"), Bash(bash .claude/scripts/story-status.sh*), Bash(bash .claude/scripts/artifact-check.sh *), Bash(bash ".claude/scripts/artifact-check.sh" *), Bash(bash ./.claude/scripts/artifact-check.sh *), Bash(git log *)
 model: haiku
 ---
 
@@ -20,7 +20,7 @@ audit. For a full gap analysis, use `/project-stage-detect`.
 
 ## Live Project State
 
-!`bash ".claude/hooks/yaml-helper.sh" resolve_config --keys project.stage,workflow`
+!`bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" resolve_config --keys project.stage,workflow`
 
 These are resolved before this skill runs. Use them as-is:
 
@@ -243,7 +243,7 @@ step is the first of these that applies:
    `Ready` or `Not Started` story) in build order — then `BLOCKED`, `OTHER`,
    `NO_STATUS` and the `COMPLETE` count:
 
-!`bash ".claude/scripts/story-status.sh"`
+!`bash "${CLAUDE_SKILL_DIR}/../../scripts/story-status.sh"`
 
    **Next up is the story on the first `IN_REVIEW`, `IN_PROGRESS` or `TODO`
    line.** The list is already current; do not run the script again, and do

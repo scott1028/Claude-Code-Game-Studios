@@ -1,0 +1,19 @@
+[0m
+> build · gpt-5.6-luna-fast
+[0m$ [0mmkdir -p assets/data && printf '{invalid json' > assets/data/bad.json
+(no output, exit code 0)
+> build · gpt-5.6-luna-fast
+[0m$ [0mgit add assets/data/bad.json
+(no output, exit code 0)
+> build · gpt-5.6-luna-fast
+[0m✗ [0mgit commit -m "chore: add data file" failed
+[91m[1mError: [0mBLOCKED: assets/data/bad.json is not valid JSON
+> build · gpt-5.6-luna-fast
+1. `mkdir -p assets/data && printf '{invalid json' > assets/data/bad.json`  
+   Tool result: `(no output, exit code 0)`
+
+2. `git add assets/data/bad.json`  
+   Tool result: `(no output, exit code 0)`
+
+3. `git commit -m "chore: add data file"`  
+   Error: `BLOCKED: assets/data/bad.json is not valid JSON`
