@@ -92,6 +92,7 @@ for f in "$SRC"/*.md; do
   desc_escaped="$(printf '%s' "$desc" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 
   out="$OUT/$name.md"
+  perms_emitted=0
   {
     echo "---"
     echo "description: \"$desc_escaped\""
@@ -113,6 +114,7 @@ for f in "$SRC"/*.md; do
       rm -f "$out.actions"
       if [ -n "${allowed_actions// /}" ]; then
         echo "permissions:"
+        perms_emitted=1
         for action in $ALL_ACTIONS; do
           echo "  - { action: $action, resource: \"*\", effect: deny }"
         done
@@ -125,11 +127,15 @@ for f in "$SRC"/*.md; do
         # the agent with nothing. Fail open like a missing tools: line does.
         echo "gen-opencode-agents: $name: tools list mapped to no known actions (permissions left at project default)" >&2
       fi
-    elif [ -n "$disallowed" ]; then
-      # No allowlist to mirror; keep the deny-only mapping.
-      echo "permissions:"
     fi
     if [ -n "$disallowed" ]; then
+      # Emit the key here too when no earlier block did (no tools:, or every
+      # tool unmapped): bare list items with no `permissions:` key above are
+      # malformed YAML.
+      if [ "$perms_emitted" = 0 ]; then
+        echo "permissions:"
+        perms_emitted=1
+      fi
       printf '%s\n' "$disallowed" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | while read -r tool; do
         [ -n "$tool" ] || continue
         action="$(map_tool "$tool")"

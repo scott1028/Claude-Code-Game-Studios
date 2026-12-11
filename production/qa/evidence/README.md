@@ -32,3 +32,28 @@ change adds.
    throwaway bare repo as origin, commit everything, push once.
 2. `opencode run --model openai/gpt-5.6-luna-fast "<scenario prompt>"` from
    that dir; scenario prompts are the first user line of each transcript.
+
+## e3-subagentstop-hook-fired-2026-12-11.txt — PASS (rework F1)
+
+Parent spawns a `general` subagent whose task carries the return contract
+"Write your full output to `production/qa/evidence/subartifact-...md`".
+Proof chain that the SubagentStop path runs end-to-end:
+`agent-audit.log` gains "Agent completed: general" (written by
+log-agent-stop.sh from `finishChild`); the child transcript captured by
+`finishChild` contains real roles and the contract line (only possible if
+`ctx.session.context({ sessionID })` returned real messages — the F1 fix);
+replaying the real `validate-agent-artifact.sh` against that captured
+transcript passes silently with the artifact present and warns with it
+renamed away.
+
+## e4-compaction-checkpoint-injected-2026-12-11.txt — PASS (rework m-A)
+
+A sandbox-only helper plugin calls `ctx.session.compact({ sessionID })`; the
+real studio-hooks compaction hook runs `session-start.sh source=compact` and
+pushes its output into the compaction's system context as
+`{ type: "text", text }` parts. The model quotes `GEARBOX-42` — a word that
+exists only in `active.md`'s CHECKPOINT region, never in the prompt — after
+compaction, proving the injection reaches the model.
+
+Sandbox-only helper plugins (compact-trigger, event-dump) are NOT part of the
+repo; everything else exercised is the committed code.

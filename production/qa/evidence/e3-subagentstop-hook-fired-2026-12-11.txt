@@ -1,0 +1,29 @@
+# E3 SubagentStop path fired with real child transcript (F1 evidence)
+
+## parent run tail (opencode run, verbatim CLI output)
+子代理結果：`done`
+
+Shell 輸出：
+```text
+held
+```
+
+## production/session-logs/agent-audit.log (written by log-agent-stop.sh from finishChild)
+20261211_233009 | ses_d9a463187ffeXpQCrk2IjvBx5d | Agent invoked: general
+20261211_233016 | ses_d9a462247ffeKeyBZ4xtmjkfJ1 | Agent completed: general
+
+## child transcript captured by finishChild (/tmp/studio-hooks-sqqfat/transcript.jsonl)
+user | You are a subagent spawned by another session.
+Write your full output to `production/qa/evidence/sub
+assistant | **Preparing to write file with patch**
+assistant | done
+idle | 
+
+## artifact on disk: production/qa/evidence/subartifact-2026-12-11.md -> hello from child
+
+## replay of the REAL validate-agent-artifact.sh against the captured transcript
+# positive (artifact present): silent, exit 0
+exit=0
+# negative (artifact renamed away): hook read the contract out of the captured transcript and warned:
+{"systemMessage":"Subagent general stopped, and the file its return contract named is not on disk: production/qa/evidence/subartifact-2026-12-11.md. Treat that phase as not done (error-recovery protocol, Trigger 0): resume the agent and tell it to write the file."}
+exit=0

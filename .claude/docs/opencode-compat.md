@@ -50,12 +50,13 @@ hosts; PowerShell variants, exotic flag spellings and mid-string tricks (e.g.
 `git -c … push`) are not fully covered, and an unlisted variant **will run**.
 Two matching notes that bite:
 
-- Shell denies match as **substrings of the whole command string** — verified:
-  a chained command containing `rm -rf …` anywhere (even inside another
-  command's argument) is denied by `rm -rf *`. That makes mid-string variants
-  like `git -c x.y push --force` fall to the `git *push*…--force*`-style rules,
-  but it also means a command merely *mentioning* a denied pattern in text or
-  an argument is blocked too.
+- Shell denies are matched **per subcommand**: the scanner splits compound
+  commands (`a && b`, `a; b`) and tests each part against the rules — so a
+  chained `… && rm -rf …` is denied by `rm -rf *` (observed), and a pattern
+  can hit inside one subcommand's quoted argument (observed: a commit message
+  mentioning `reset --hard` tripped `git *reset *--hard*`). What still slips
+  through: forms the scanner does not parse into a matching subcommand, e.g.
+  `bash -c 'rm -rf …'`.
 - Path resources differ: `**/.env*` did NOT deny a repo-root `.env` (verified)
   — root-level `.env*` is denied separately; the same applies to `*.uasset` /
   `*.umap`.
@@ -87,7 +88,14 @@ event model cannot mirror it exactly. What differs, honestly:
 - **SubagentStop is event-based.** V2 subagents run in the background; the tool
   call returns while the child is still running, so `log-agent-stop.sh` and
   `validate-agent-artifact.sh` run on the child session's
-  execution.succeeded/failed lifecycle event instead of the tool call.
+  execution.succeeded/failed lifecycle event instead of the tool call (event
+  fields live under `event.data` in v2.5.0; proof:
+  `production/qa/evidence/e3-subagentstop-hook-fired-2026-12-11.txt`).
+- **Stop is idle-based and currently inert.** `session-stop.sh` fires on a
+  session `idle` event; no idle event exists in the observed v2.5.0 vocabulary
+  (full event dump during subagent + compaction runs), so it does not fire
+  today. The wiring stays for when such an event lands; child-session events
+  are excluded from it regardless.
 - **Hooks behave the same otherwise.** The write/read/commit/push validators run
   through `.opencode/plugins/studio-hooks.ts`; a blocked action surfaces as a
   tool error carrying the hook's reason.

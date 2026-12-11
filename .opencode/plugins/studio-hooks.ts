@@ -1,14 +1,15 @@
 // studio-hooks.ts — run the repo's Claude Code shell hooks (.claude/hooks/*.sh)
 // under OpenCode by synthesizing the Claude hook payload on stdin.
 //
-// Mapping (mirrors .claude/settings.json):
+// Mapping (modeled on .claude/settings.json's hook wiring; not a full mirror —
+// see .claude/docs/opencode-compat.md "Hook parity limits"):
 //   PreToolUse Bash        -> validate-commit, validate-push
 //   PreToolUse Write|Edit  -> validate-registry, validate-write
 //   PreToolUse Read        -> validate-read
 //   PostToolUse Write|Edit -> validate-assets, validate-skill-change (advisory)
 //   SessionStart           -> session-start, detect-gaps, log-instructions (first prompt per session; logged only — no injection channel exists at session start)
 //   PreCompact             -> pre-compact + session-start(source=compact), pushed into the compaction's system context so the checkpoint survives
-//   Stop                   -> session-stop (async, on idle)
+//   Stop                   -> session-stop (async, on idle; no idle event observed in v2.5.0 — see compat doc)
 //   SubagentStart          -> log-agent (on subagent tool call)
 //   SubagentStop           -> log-agent-stop + validate-agent-artifact on the child session's execution.succeeded/failed event — V2 subagents run in the background, so execute.after fires at spawn while the child is still running and can never see its output
 //   Notification           -> notify (fire-and-forget on permission evaluate)
@@ -168,16 +169,26 @@ function injectAdvisory(event: any, lines: string[]): void {
 
 // Best-effort Claude-format transcript JSONL for scripts that read a
 // transcript path (validate-agent-artifact.sh reads agent_transcript_path).
+// v2.5.0 context() elements are { type: "user"|"assistant", text?, content? }:
+// the role lives on `type`, and user messages carry top-level `text` with no
+// content array — reading only role/content produced all-empty user lines.
+function messageRole(m: any): string {
+  return String(m?.type ?? m?.role ?? m?.info?.role ?? "user")
+}
+
+function messageText(m: any): string {
+  const parts = Array.isArray(m?.content) ? m.content : Array.isArray(m?.parts) ? m.parts : []
+  const fromParts = parts.map((p: any) => (typeof p === "string" ? p : p?.text ?? "")).join("")
+  return fromParts || (typeof m?.text === "string" ? m.text : "")
+}
+
 function writeTranscript(messages: readonly any[]): string | undefined {
   try {
     const dir = mkdtempSync(join(tmpdir(), "studio-hooks-"))
     const file = join(dir, "transcript.jsonl")
     const lines = messages.map((m) => {
-      const role = m?.role ?? m?.info?.role ?? "user"
-      const parts = Array.isArray(m?.content) ? m.content : Array.isArray(m?.parts) ? m.parts : []
-      const text = parts
-        .map((p: any) => (typeof p === "string" ? p : p?.text ?? ""))
-        .join("")
+      const role = messageRole(m)
+      const text = messageText(m)
       return JSON.stringify({ type: role, message: { role, content: [{ type: "text", text }] }, text })
     })
     writeFileSync(file, lines.join("\n") + "\n")
@@ -194,10 +205,8 @@ function lastAssistantText(context: any): string {
     const messages: any[] = Array.isArray(context) ? context : (context?.messages ?? [])
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
-      const role = m?.role ?? m?.info?.role
-      if (role !== "assistant") continue
-      const parts = Array.isArray(m?.content) ? m.content : Array.isArray(m?.parts) ? m.parts : []
-      const text = parts.map((p: any) => (typeof p === "string" ? p : p?.text ?? "")).join("")
+      if (messageRole(m) !== "assistant") continue
+      const text = messageText(m)
       if (text) return text
     }
   } catch {
@@ -211,11 +220,28 @@ export default Plugin.define({
   async setup(ctx) {
     const root = (ctx.location as any)?.project?.canonical ?? ctx.location.directory
     const startedSessions = new Set<string>()
+    // Eviction policy for the call/child maps below (m-E): entries are dropped
+    // after STALE_MS or when the map passes MAX_TRACKED (oldest first), so a
+    // lost execute.after or a swallowed terminal event cannot grow them for
+    // the life of the server. Sweep runs on each tool call, cheap because it
+    // no-ops under SWEEP_FLOOR entries.
+    const STALE_MS = 10 * 60_000
+    const MAX_TRACKED = 500
+    const SWEEP_FLOOR = 64
+    const sweep = <T extends { ts: number }>(m: Map<string, T>) => {
+      if (m.size < SWEEP_FLOOR) return
+      const cutoff = Date.now() - STALE_MS
+      for (const [k, v] of m) if (v.ts < cutoff) m.delete(k)
+      while (m.size > MAX_TRACKED) m.delete(m.keys().next().value as string)
+    }
     // PreToolUse advisories keyed by tool call id, drained by execute.after.
-    const pendingAdvisories = new Map<string, string[]>()
+    const pendingAdvisories = new Map<string, { lines: string[]; ts: number }>()
     // Background child sessions spawned through the subagent tool, awaiting
     // their execution.succeeded/failed event (SubagentStop equivalent).
-    const runningChildren = new Map<string, { agent?: string; callId: string }>()
+    const runningChildren = new Map<string, { agent?: string; callId: string; ts: number }>()
+    // Every child session id ever seen, kept after completion (bounded): a
+    // child's idle events must never fire session-stop.sh.
+    const childSids = new Set<string>()
 
     // SessionStart equivalent: once per session, on its first prompt. Output
     // has no injection channel before the model's first turn; it is logged
@@ -243,6 +269,7 @@ export default Plugin.define({
     // PreToolUse equivalents. Only a HookBlockError may propagate; any other
     // failure logs and lets the tool run (fail-open contract).
     await ctx.tool.hook("execute.before", (event: any) => {
+      sweep(pendingAdvisories)
       const advisories: string[] = []
       try {
         const sid = event.sessionID ?? "opencode"
@@ -274,16 +301,19 @@ export default Plugin.define({
         if (e instanceof HookBlockError) throw e
         console.error(`studio-hooks: execute.before failed (running tool anyway): ${e}`)
       }
-      if (advisories.length && event.id) pendingAdvisories.set(String(event.id), advisories)
+      if (advisories.length && event.id) pendingAdvisories.set(String(event.id), { lines: advisories, ts: Date.now() })
     })
 
     // PostToolUse equivalents. OpenCode fires this after the call settled; it
     // cannot block, so a hook denial here is logged as a warning. Runs only on
     // completed calls; stashed PreToolUse advisories are injected either way.
     await ctx.tool.hook("execute.after", async (event: any) => {
+      sweep(pendingAdvisories)
+      sweep(runningChildren)
       const callId = String(event.id ?? "")
-      const stashed = pendingAdvisories.get(callId)
-      if (stashed) pendingAdvisories.delete(callId)
+      const stashedEntry = pendingAdvisories.get(callId)
+      if (stashedEntry) pendingAdvisories.delete(callId)
+      const stashed = stashedEntry?.lines
 
       // SubagentStop anchor: the spawn returns while the child is still
       // running; remember its session id and let the lifecycle event below
@@ -294,7 +324,10 @@ export default Plugin.define({
           runningChildren.set(childSid, {
             agent: event.input?.subagent_type ?? event.input?.agent ?? event.input?.name,
             callId,
+            ts: Date.now(),
           })
+          childSids.add(childSid)
+          while (childSids.size > MAX_TRACKED) childSids.delete(childSids.values().next().value as string)
         }
         injectAdvisory(event, stashed ?? [])
         return
@@ -336,8 +369,8 @@ export default Plugin.define({
     // PreCompact equivalent. pre-compact.sh logs the compaction; OpenCode
     // never re-fires SessionStart(source=compact) the way Claude Code does, so
     // the session checkpoint would reach no one after a compaction — push it
-    // into the compaction's system context instead (verified to survive into
-    // the post-compaction context).
+    // into the compaction's system context as { type:"text", text } parts
+    // (injection proof: production/qa/evidence/, compaction scenario).
     await ctx.session.hook("compaction", (event: any) => {
       const sid = event.sessionID ?? "opencode"
       try {
@@ -369,7 +402,14 @@ export default Plugin.define({
     })
 
     // Notification equivalent: fire-and-forget, off the critical path.
+    // permission.evaluate can fire several times per prompt; one notify.sh
+    // per window is enough (throttle keeps a chatty evaluate loop from
+    // spawning a shell storm).
+    let lastNotifyAt = 0
     await ctx.permission.hook("evaluate", (event: any) => {
+      const now = Date.now()
+      if (now - lastNotifyAt < 2_000) return
+      lastNotifyAt = now
       runHookAsync(root, "notify.sh", {
         hook_event_name: "Notification",
         notification_type: "permission_prompt",
@@ -387,14 +427,22 @@ export default Plugin.define({
       try {
         let context: any
         try {
-          context = await (ctx.session as any).context?.(childSid)
+          // Object-form argument — the server signature is context({ sessionID })
+          // (positional throws a SchemaError, which used to leave every child
+          // transcript empty and validate-agent-artifact silently inert).
+          context = await (ctx.session as any).context?.({ sessionID: childSid })
         } catch {
-          /* context() unavailable on this build; send what we have */
+          /* belt-and-suspenders: send what we have */
         }
         const messages: any[] = Array.isArray(context) ? context : (context?.messages ?? [])
         const transcriptPath = writeTranscript(messages)
         const payload: any = {
           hook_event_name: "SubagentStop",
+          // NOTE(id asymmetry, m-D): SubagentStart fires on the PARENT session
+          // with the parent's tool-call id; SubagentStop fires when the CHILD
+          // session finishes, so session_id is the child's and agent_id is the
+          // parent call id recorded at spawn. Claude Code keys both on the
+          // agent run; there is no shared id to reconcile them by here.
           session_id: childSid,
           cwd: root,
           agent_type: run.agent,
@@ -423,17 +471,43 @@ export default Plugin.define({
       const seenIdle = new Set<string>()
       for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
         try {
-          const p: any = (ev as any).properties ?? {}
-          if (String(ev.type).startsWith("session.execution.") && runningChildren.has(p.sessionID)) {
+          // Event payloads carry their fields under `data` in v2.5.0
+          // (`properties` is the older shape; kept as fallback). Reading only
+          // `properties` left sessionID undefined on every event, so no child
+          // ever matched and SubagentStop silently never fired.
+          const p: any = (ev as any).data ?? (ev as any).properties ?? {}
+          const type = String(ev.type)
+          // Terminal events only. The vocabulary also carries
+          // session.execution.started / .interrupted; treating `started` as a
+          // finish would run finishChild while the child is still running and
+          // drop it from the map, so the real terminal event gets ignored.
+          if (
+            (type.endsWith("session.execution.succeeded") || type.endsWith("session.execution.failed")) &&
+            runningChildren.has(p.sessionID)
+          ) {
             finishChild(p.sessionID, runningChildren.get(p.sessionID)!)
             runningChildren.delete(p.sessionID)
             continue
           }
-          if (!String(ev.type).includes("idle")) continue
+          if (!type.includes("idle")) continue
           const sid = p.sessionID ?? (ev as any).sessionID
-          if (!sid || seenIdle.has(sid)) continue
+          // A child session going idle is not the user's session stopping;
+          // session-stop.sh must fire once per top-level session only.
+          if (!sid || seenIdle.has(sid) || childSids.has(sid)) continue
           seenIdle.add(sid)
-          runHookAsync(root, "session-stop.sh", { session_id: sid, cwd: root })
+          let transcriptPath: string | undefined
+          try {
+            const context = await (ctx.session as any).context?.({ sessionID: sid })
+            transcriptPath = writeTranscript(Array.isArray(context) ? context : (context?.messages ?? []))
+          } catch {
+            /* Stop payload stays valid without a transcript */
+          }
+          runHookAsync(root, "session-stop.sh", {
+            hook_event_name: "Stop",
+            session_id: sid,
+            cwd: root,
+            ...(transcriptPath ? { transcript_path: transcriptPath } : {}),
+          })
         } catch (e) {
           console.error(`studio-hooks: lifecycle hook failed: ${e}`)
         }
@@ -446,6 +520,8 @@ export default Plugin.define({
 
 function pushSystemContext(event: any, text: string): void {
   if (!text) return
-  if (Array.isArray(event?.system)) event.system.push(text)
+  // Parts shape per the compaction event docs ({ type, text }), not a bare
+  // string — see production/qa/evidence/ for the injection proof.
+  if (Array.isArray(event?.system)) event.system.push({ type: "text", text })
   else console.log(`studio-hooks: compaction context (no system channel): ${text.slice(0, 300)}`)
 }

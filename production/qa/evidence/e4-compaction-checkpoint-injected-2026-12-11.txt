@@ -1,0 +1,26 @@
+# E4 compaction checkpoint injected through studio-hooks (m-A evidence)
+
+## setup: sandbox repo has production/session-state/active.md with a CHECKPOINT region
+## containing 'Secret checkpoint word: GEARBOX-42'. A sandbox-only trigger plugin calls
+## ctx.session.compact({sessionID}) 15 s after the prompt (trigger log below); the real
+## studio-hooks compaction hook then runs session-start.sh source=compact and pushes its
+## output into event.system as { type: "text", text } parts.
+
+## compact-trigger.log (sandbox helper)
+prompt seen=true keys=sessionID,messageID,prompt,metadata,delivery
+compact ok
+
+## run transcript tail (opencode run, verbatim CLI output, ANSI stripped)
+
+> build · gpt-5.6-luna-fast
+$ sleep 20
+(no output, exit code 0)
+> build · gpt-5.6-luna-fast
+符合條件的原文：
+
+> - The context included `GEARBOX-42` and multiple occurrences of `CHECKPOINT`.
+
+**是否發生 compaction：是。**
+
+## The prompt never contained the checkpoint text; GEARBOX-42 exists only in active.md,
+## so quoting it after compaction proves the injection path reached the model.
